@@ -45,6 +45,24 @@ it; the game doesn't ship one).
 Remove other stutter fixes first: SCSKiller installs a `d3d12.dll` in the same folder
 and also holds pipelines - two tools doing that at once isn't tested.
 
+## Two options (new in 0.4.0)
+
+The download has two settings files:
+
+- **`glidepath.ini` - Option B (the default): stand-in pipelines.** When the game needs
+  a graphics pipeline that hasn't been built on your PC yet, it gets a stand-in at once
+  and the real one compiles in the background; what it draws appears a few frames late
+  the first time, instead of the frame stalling. This removes most shader hitches even
+  on a first playthrough. Compute pipelines are never stood in for (skipping compute
+  work can leave lasting glitches), so a first playthrough can still show a few short
+  compute-shader hitches - once each, then they are preloaded.
+- **`Option A\glidepath.ini` - Option A: no stand-ins.** If you see anything wrong on
+  screen (objects missing for more than a moment, flicker), copy this one over
+  `glidepath.ini`. Shaders are then recorded in the first session and preloaded from the
+  second, with no pop-in.
+
+Tested with Option B on a cold first boot (every shader cache empty): the time the game spent waiting for shaders while playing fell from 2.4 s to about 0.7 s on the same route; what is left is compute shaders, once each.
+
 ## How it works
 
 - **Shader preloading**: every shader pipeline the game builds is recorded in
@@ -72,7 +90,7 @@ Nothing in the game's files or code is modified. The fix hooks only Direct3D 12.
 
 Everything is in `glidepath.ini`. **F9** switches the memory fix on and off while
 playing (rising chime = on), **F8** marks a stutter in the log.
-`[Shaders] Preload = 0` turns the shader preloading off (recording carries on).
+`[Shaders] Async = 0` turns the stand-ins off; `[Shaders] Preload = 0` turns the shader preloading off (recording carries on).
 
 ## Building
 
@@ -98,6 +116,10 @@ Marked `GLIDEPATH` in the source.
   (`frostbite.h`), the texture pool cap, the data read throttle, the development
   probe. Reflex is left to the game.
 - This game's profile: `profiles/LiesOfP.ini`.
+- 0.4.0: stand-in pipelines (`[Shaders] Async`, `pso.cpp`); frame timing that falls back to
+  the kernel's present calls when something else takes over DXGI's Present; a controller
+  recorder for automated test runs (`input.cpp`, off unless `[Input] Mode` is set); the last
+  launch's log kept as `glidepath.last-launch.log`.
 
 ## Credits
 
