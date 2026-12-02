@@ -67,6 +67,10 @@
 //  pipeline compiles in the background while its draws/dispatches are skipped,
 //  instead of the game waiting (first-playthrough shader hitches). The last
 //  launch's log is kept as glidepath.last-launch.log.
+//  0.5.0 (The First Berserker: Khazan, Unreal Engine 4): pipelines built ahead
+//  of the game from a recipe file ([Shaders] Ahead, AheadCompute; pso.cpp), render
+//  targets in the pool ([Fix] SuballocateRenderTargets), frame timing from the
+//  kernel's present calls when DXGI's Present is taken over.
 //
 //  Logging (glidepath.ini), ordered by detail as in Mouse Fix: 1 = what
 //  was hooked and any errors, then quiet. 2 = also a HITCH line per slow
@@ -113,7 +117,7 @@ static char g_ueSummary[512] = "";   // what UeApplyEngineIni did (DllMain), log
 // The version only changes when a version is released. Which build this is
 // - the commit it was built from, uncommitted changes, when - comes from
 // build.bat (build_id.h) and the compiler, so every log names its exact build.
-static const char* MOD_VERSION = "0.4.1";   // GLIDEPATH version (forked from Ishimura Patch 0.3.12)
+static const char* MOD_VERSION = "0.5.0";   // GLIDEPATH version (forked from Ishimura Patch 0.3.12)
 #if __has_include("build_id.h")
 #include "build_id.h"
 #else
@@ -571,7 +575,7 @@ static void ReadConfig(Config& c, const Config& fb)
     if (c.hitchMs < 1) c.hitchMs = fb.hitchMs;
     if (c.blockMB < 16 || c.blockMB > 256) c.blockMB = fb.blockMB;
     if (c.prewarmBlocks < 0 || c.prewarmBlocks > 16) c.prewarmBlocks = fb.prewarmBlocks;
-    if (c.maxResourceKB < 64 || c.maxResourceKB > 16384) c.maxResourceKB = fb.maxResourceKB;
+    if (c.maxResourceKB < 64 || c.maxResourceKB > 262144) c.maxResourceKB = fb.maxResourceKB;   // GLIDEPATH 0.4: up to 256 MB (render targets)
     if (c.maxPoolMB != 0 && (c.maxPoolMB < 256 || c.maxPoolMB > 16384)) c.maxPoolMB = fb.maxPoolMB;   // 0: automatic
     if (c.maxPoolMB != 0 && c.maxPoolMB < c.blockMB) c.maxPoolMB = c.blockMB;
     if (c.hostBlockMB < 4 || c.hostBlockMB > 64) c.hostBlockMB = fb.hostBlockMB;
@@ -1821,6 +1825,164 @@ struct SubTracker final : IUnknown
 // GLIDEPATH: why requests stay with the game - counted per reason and logged with
 // the SUB line every 30 s, so a game's remaining slow allocations can be told apart
 // (RE4: 23-107 per hitch with the pool far from full, 2026-11-30).
+// ----------------------------------------------------------------------------
+// GLIDEPATH 0.4: pooled render targets ([Fix] SuballocateRenderTargets)
+// ----------------------------------------------------------------------------
+//  Khazan re-creates ~85 render targets (~1 GB) in one frame when its render
+//  size flips, 32-40 ms of it Windows making that memory available
+//  (2026-12-01). Placed in the pool's blocks they cost nothing to make, but a
+//  placed render target or depth buffer must be initialized before use: each
+//  one is queued here and DiscardResource'd on the mod's own queue, which is
+//  waited for (once per burst) before the game's next ExecuteCommandLists on
+//  any queue goes through - nothing of the game's can touch one earlier.
+static volatile LONG g_rtPool = -1;
+static thread_local bool t_rtOk = false;   // set by the committed variants that take a resource state (not barrier layouts)
+static bool RtPoolOn()
+{
+    if (g_rtPool < 0)
+        InterlockedExchange(&g_rtPool, GetPrivateProfileIntA("Fix", "SuballocateRenderTargets", 0, g_files.iniPath) ? 1 : 0);
+    return g_rtPool > 0;
+}
+struct RtInit { ID3D12Resource* res; D3D12_RESOURCE_STATES state; bool depth; };
+static SRWLOCK g_rtLock = SRWLOCK_INIT;
+static RtInit  g_rtQueue[4096];
+static volatile LONG g_rtQueued, g_rtPooled, g_rtFlushes, g_rtDropped;
+static volatile LONG64 g_rtFlushTicks;
+static ID3D12CommandQueue* g_rtQ;
+static ID3D12Fence* g_rtFence; static HANDLE g_rtEvent; static UINT64 g_rtFenceValue;
+
+static void RtInitQueue(void* object, D3D12_RESOURCE_STATES state, const D3D12_RESOURCE_DESC* rd)
+{
+    ID3D12Resource* res = NULL;
+    if (!object || FAILED(((IUnknown*)object)->QueryInterface(IID_PPV_ARGS(&res))) || !res) return;
+    InterlockedIncrement(&g_rtPooled);
+    AcquireSRWLockExclusive(&g_rtLock);
+    if (g_rtQueued < 4096)
+    {
+        g_rtQueue[g_rtQueued] = { res, state, (rd->Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0 };
+        InterlockedIncrement(&g_rtQueued);
+        res = NULL;
+    }
+    ReleaseSRWLockExclusive(&g_rtLock);
+    if (res) { res->Release(); InterlockedIncrement(&g_rtDropped); }
+}
+
+// Called before every ExecuteCommandLists of the game's. What is queued is initialized on the
+// queue that is about to run (a DIRECT one): its commands go first on that queue, so nothing
+// waits. Another queue submitting before that has finished waits for it (rare); a first
+// submission from a queue that can't discard (compute, copy) goes to the mod's own queue
+// and is waited for. First version waited every time: 1,426 waits, 2 ms each, in a
+// 165 s Khazan session (2026-12-01).
+struct RtCtx { ID3D12CommandAllocator* alloc; ID3D12GraphicsCommandList* list; UINT64 value; };
+static RtCtx g_rtCtx[16];
+static int   g_rtCtxN;
+static ID3D12CommandQueue* g_rtLastQueue;   // where the last batch went
+static thread_local bool t_rtFlushing = false;
+static volatile LONG g_rtWaits;
+static volatile LONG g_rtInFlight;          // a batch was submitted and hasn't been seen finished yet
+
+static void RtInitFlush(ID3D12CommandQueue* q, bool direct)
+{
+    if (t_rtFlushing) return;
+    AcquireSRWLockExclusive(&g_rtLock);
+    LONG n = g_rtQueued;
+    // an earlier batch still running on another queue: this one must not get ahead of it
+    if (g_rtInFlight && g_rtFence)
+    {
+        if (g_rtFence->GetCompletedValue() >= g_rtFenceValue) InterlockedExchange(&g_rtInFlight, 0);
+        else if (g_rtLastQueue != q)
+        {
+            InterlockedIncrement(&g_rtWaits);
+            g_rtFence->SetEventOnCompletion(g_rtFenceValue, g_rtEvent);
+            WaitForSingleObject(g_rtEvent, 5000);
+            InterlockedExchange(&g_rtInFlight, 0);
+        }
+    }
+    if (n > 0)
+    {
+        LONGLONG t0 = Now();
+        ID3D12Device* dev = NULL;
+        g_rtQueue[0].res->GetDevice(IID_PPV_ARGS(&dev));
+        bool ok = dev != NULL;
+        if (ok && !g_rtFence)
+        {
+            ok = SUCCEEDED(dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&g_rtFence)));
+            if (ok) g_rtEvent = CreateEventA(NULL, FALSE, FALSE, NULL);
+        }
+        ID3D12CommandQueue* target = q;
+        if (ok && !direct)
+        {
+            if (!g_rtQ)
+            {
+                D3D12_COMMAND_QUEUE_DESC qd = {}; qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+                t_probeQueue = true;   // the mod's own queue: not counted, not watched
+                ok = SUCCEEDED(dev->CreateCommandQueue(&qd, IID_PPV_ARGS(&g_rtQ)));
+                t_probeQueue = false;
+                if (ok) g_rtQ->SetName(L"Glidepath render target init");
+            }
+            target = g_rtQ;
+        }
+        // a command list whose last run has finished, or a new one
+        RtCtx* c = NULL;
+        if (ok)
+        {
+            UINT64 done = g_rtFence->GetCompletedValue();
+            for (int i = 0; i < g_rtCtxN && !c; ++i) if (g_rtCtx[i].value <= done) c = &g_rtCtx[i];
+            if (c) ok = SUCCEEDED(c->alloc->Reset()) && SUCCEEDED(c->list->Reset(c->alloc, NULL));
+            else if (g_rtCtxN < 16)
+            {
+                c = &g_rtCtx[g_rtCtxN];
+                ok = SUCCEEDED(dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&c->alloc))) &&
+                     SUCCEEDED(dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, c->alloc, NULL, IID_PPV_ARGS(&c->list)));
+                if (ok) ++g_rtCtxN; else c = NULL;
+            }
+            else
+            {   // all sixteen still running: wait for the oldest batch, then take the first
+                g_rtFence->SetEventOnCompletion(g_rtFenceValue, g_rtEvent);
+                WaitForSingleObject(g_rtEvent, 5000);
+                c = &g_rtCtx[0];
+                ok = SUCCEEDED(c->alloc->Reset()) && SUCCEEDED(c->list->Reset(c->alloc, NULL));
+            }
+        }
+        if (ok && c)
+        {
+            for (LONG i = 0; i < n; ++i)
+            {
+                RtInit& r = g_rtQueue[i];
+                D3D12_RESOURCE_STATES want = r.depth ? D3D12_RESOURCE_STATE_DEPTH_WRITE : D3D12_RESOURCE_STATE_RENDER_TARGET;
+                D3D12_RESOURCE_BARRIER br = {};
+                br.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                br.Transition.pResource = r.res; br.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                if (r.state != want) { br.Transition.StateBefore = r.state; br.Transition.StateAfter = want; c->list->ResourceBarrier(1, &br); }
+                c->list->DiscardResource(r.res, NULL);
+                if (r.state != want) { br.Transition.StateBefore = want; br.Transition.StateAfter = r.state; c->list->ResourceBarrier(1, &br); }
+            }
+            c->list->Close();
+            ID3D12CommandList* l = c->list;
+            t_rtFlushing = true;                       // these go through the hooks again
+            target->ExecuteCommandLists(1, &l);
+            target->Signal(g_rtFence, ++g_rtFenceValue);
+            t_rtFlushing = false;
+            c->value = g_rtFenceValue;
+            g_rtLastQueue = target;
+            InterlockedExchange(&g_rtInFlight, 1);
+            if (target != q)
+            {   // the mod's own queue: the game's queue must not run before it has finished
+                InterlockedIncrement(&g_rtWaits);
+                g_rtFence->SetEventOnCompletion(g_rtFenceValue, g_rtEvent);
+                WaitForSingleObject(g_rtEvent, 5000);
+            }
+        }
+        else if (!g_rtDropped) Log("RT: couldn't initialize pooled render targets - set SuballocateRenderTargets = 0 if anything looks wrong");
+        for (LONG i = 0; i < n; ++i) g_rtQueue[i].res->Release();
+        InterlockedExchange(&g_rtQueued, 0);
+        if (dev) dev->Release();
+        InterlockedIncrement(&g_rtFlushes);
+        InterlockedAdd64(&g_rtFlushTicks, Now() - t0);
+    }
+    ReleaseSRWLockExclusive(&g_rtLock);
+}
+
 enum SkipWhy { SK_CLEAR, SK_NODE, SK_HEAPFLAGS, SK_MSAA, SK_RTDS, SK_UAVTEX, SK_HOSTKIND, SK_HEAPTYPE, SK_TOOBIG, SK_INFO, SK_COUNT };
 static const char* const SKIP_NAMES[SK_COUNT] = { "render target/depth (clear value)", "multi-GPU node", "heap flags (zeroed etc.)",
     "MSAA", "render target/depth/simultaneous flags", "GPU-written texture", "CPU-visible non-buffer", "custom heap", "too large", "no size info" };
@@ -1832,7 +1994,15 @@ static SubPool* SubEligible(ID3D12Device* d, const D3D12_HEAP_PROPERTIES* hp, D3
                             UINT64& bytes)
 {
     if (!g_sub.on || !g_sub.tierOk || !pp || !hp || !rd) return NULL;
-    if (cv) SKIP(SK_CLEAR);
+    // GLIDEPATH 0.4: [Fix] SuballocateRenderTargets - render targets and depth buffers are
+    // placed in the DEFAULT pool too; the mod then does the initialization (DiscardResource)
+    // Direct3D asks of a placed one before its first use (RtInit below)
+    const D3D12_RESOURCE_FLAGS RTDS = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+    bool rt = RtPoolOn() && t_rtOk && hp->Type == D3D12_HEAP_TYPE_DEFAULT && (rd->Flags & RTDS) && rd->SampleDesc.Count == 1 &&
+              !(rd->Flags & ~(RTDS | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS | D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)) &&
+              (hf == D3D12_HEAP_FLAG_NONE || hf == D3D12_HEAP_FLAG_CREATE_NOT_ZEROED);
+    if (rt) hf = D3D12_HEAP_FLAG_CREATE_NOT_ZEROED;   // the DEFAULT pool: its content is discarded before use anyway
+    if (cv && !rt) SKIP(SK_CLEAR);
     if (hp->CreationNodeMask > 1 || hp->VisibleNodeMask > 1) SKIP(SK_NODE);
     // GLIDEPATH: a zero-filled request (no CREATE_NOT_ZEROED) goes to the ZEROED pool - fresh pages only
     bool wantZero = hf == D3D12_HEAP_FLAG_NONE && (hp->Type == D3D12_HEAP_TYPE_DEFAULT || hp->Type == D3D12_HEAP_TYPE_UPLOAD) &&
@@ -1856,8 +2026,8 @@ static SubPool* SubEligible(ID3D12Device* d, const D3D12_HEAP_PROPERTIES* hp, D3
     switch (hp->Type)
     {
     case D3D12_HEAP_TYPE_DEFAULT:
-        if (rd->Flags & ~D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) SKIP(SK_RTDS);
-        if ((rd->Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) && rd->Dimension != D3D12_RESOURCE_DIMENSION_BUFFER &&
+        if ((rd->Flags & ~D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) && !rt) SKIP(SK_RTDS);
+        if (!rt && (rd->Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) && rd->Dimension != D3D12_RESOURCE_DIMENSION_BUFFER &&
             !g_cfg.subGpuTextures && !(wantZero && g_cfg.subZeroedUavTex))   // GLIDEPATH: fresh zero pages hold no leftovers
             SKIP(SK_UAVTEX);
         if (g_pt.v && !(g_pt.v->kinds & (rd->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ? 1 : 2))) return NULL;
@@ -2030,14 +2200,44 @@ static void SubPrewarm(ID3D12Device* dev)
     if (g_pt.v) { dev->AddRef(); if ((t = CreateThread(NULL, 0, PoolTestTimer, dev, 0, NULL))) CloseHandle(t); else dev->Release(); }
 }
 
+// GLIDEPATH 0.4: [Fix] RenderTargetsNotZeroed. Render targets and depth buffers stay with
+// the game (committed), and Windows zero-fills each one. Khazan re-creates ~85 of them
+// (~1 GB) in one frame, 32-37 ms of it waiting for that memory (2026-12-01). With this on
+// they are asked for without the zero-fill, as the game's other memory already is.
+static volatile LONG g_rtNotZeroed = -1, g_rtSeen, g_rtHadFlag, g_rtChanged;
+static LONG64 volatile g_rtBytes;
+static D3D12_HEAP_FLAGS RtNoZero(ID3D12Device* d, D3D12_HEAP_FLAGS hf, const D3D12_HEAP_PROPERTIES* hp, const D3D12_RESOURCE_DESC* rd)
+{
+    if (!hp || !rd || hp->Type != D3D12_HEAP_TYPE_DEFAULT ||
+        !(rd->Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL))) return hf;
+    if (g_rtNotZeroed < 0)
+        InterlockedExchange(&g_rtNotZeroed, GetPrivateProfileIntA("Fix", "RenderTargetsNotZeroed", 0, g_files.iniPath) ? 1 : 0);
+    LONG n = InterlockedIncrement(&g_rtSeen);
+    bool had = (hf & D3D12_HEAP_FLAG_CREATE_NOT_ZEROED) != 0;
+    if (had) InterlockedIncrement(&g_rtHadFlag);
+    if (n == 1)
+        Log2("RT: the game's first render target / depth buffer: heap flags 0x%X (%s), %llux%u format %d - RenderTargetsNotZeroed = %ld",
+             (unsigned)hf, had ? "already not zero-filled" : "zero-filled", (unsigned long long)rd->Width, rd->Height, (int)rd->Format, g_rtNotZeroed);
+    if (had || !g_rtNotZeroed) return hf;
+    InterlockedIncrement(&g_rtChanged);
+    return hf | D3D12_HEAP_FLAG_CREATE_NOT_ZEROED;
+}
+
 static HRESULT STDMETHODCALLTYPE h_CCR(ID3D12Device* d, const D3D12_HEAP_PROPERTIES* hp, D3D12_HEAP_FLAGS hf,
     const D3D12_RESOURCE_DESC* rd, D3D12_RESOURCE_STATES st, const D3D12_CLEAR_VALUE* cv, REFIID riid, void** pp)
 {
+    hf = RtNoZero(d, hf, hp, rd);
     CallScope s;
     UINT64 bytes = 0; HRESULT hr;
-    if (o_CPR && SubTry(d, hp, hf, rd, cv, pp, bytes, hr,
-            [&](ID3D12Heap* h, UINT64 off) { return o_CPR(d, h, off, rd, st, NULL, riid, pp); }))
-    { Finish(s, K_SUB, hr, bytes, hp, hf, rd, 0); return hr; }
+    t_rtOk = true;
+    bool sub = o_CPR && SubTry(d, hp, hf, rd, cv, pp, bytes, hr,
+            [&](ID3D12Heap* h, UINT64 off) { return o_CPR(d, h, off, rd, st, cv, riid, pp); });
+    t_rtOk = false;
+    if (sub)
+    {
+        if (rd->Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) RtInitQueue(*pp, st, rd);
+        Finish(s, K_SUB, hr, bytes, hp, hf, rd, 0); return hr;
+    }
     hr = o_CCR(d, hp, hf, rd, st, cv, riid, pp);
     Finish(s, K_COMMITTED, hr, ResourceBytes(d, rd), hp, hf, rd, 0);
     return hr;
@@ -2046,6 +2246,7 @@ static HRESULT STDMETHODCALLTYPE h_CCR1(ID3D12Device* d, const D3D12_HEAP_PROPER
     const D3D12_RESOURCE_DESC* rd, D3D12_RESOURCE_STATES st, const D3D12_CLEAR_VALUE* cv,
     ID3D12ProtectedResourceSession* ps, REFIID riid, void** pp)
 {
+    hf = RtNoZero(d, hf, hp, rd);
     CallScope s;
     UINT64 bytes = 0; HRESULT hr;
     if (!ps && o_CPR && SubTry(d, hp, hf, rd, cv, pp, bytes, hr,
@@ -2059,6 +2260,7 @@ static HRESULT STDMETHODCALLTYPE h_CCR2(ID3D12Device* d, const D3D12_HEAP_PROPER
     const D3D12_RESOURCE_DESC1* rd, D3D12_RESOURCE_STATES st, const D3D12_CLEAR_VALUE* cv,
     ID3D12ProtectedResourceSession* ps, REFIID riid, void** pp)
 {
+    hf = RtNoZero(d, hf, hp, DESC(rd));
     CallScope s;
     UINT64 bytes = 0; HRESULT hr;
     if (!ps && o_CPR1 && SubTry(d, hp, hf, DESC(rd), cv, pp, bytes, hr,
@@ -2072,6 +2274,7 @@ static HRESULT STDMETHODCALLTYPE h_CCR3(ID3D12Device* d, const D3D12_HEAP_PROPER
     const D3D12_RESOURCE_DESC1* rd, D3D12_BARRIER_LAYOUT lay, const D3D12_CLEAR_VALUE* cv,
     ID3D12ProtectedResourceSession* ps, UINT32 nf, const DXGI_FORMAT* fmts, REFIID riid, void** pp)
 {
+    hf = RtNoZero(d, hf, hp, DESC(rd));
     CallScope s;
     UINT64 bytes = 0; HRESULT hr;
     if (!ps && o_CPR2 && SubTry(d, hp, hf, DESC(rd), cv, pp, bytes, hr,
@@ -2560,6 +2763,10 @@ static void OnFrame()
                 for (int k = 0; k < SK_COUNT; ++k)
                     if (g_skip[k]) w += _snprintf_s(why + w, sizeof(why) - w, _TRUNCATE, "%s%s %ld", w ? " | " : "", SKIP_NAMES[k], g_skip[k]);
                 Log2("SUB left with the game (since start): %s", why[0] ? why : "none");
+                if (g_rtSeen)
+                    Log2("RT render targets / depth buffers made (since start): %ld | already without zero-fill %ld | zero-fill removed by the mod %ld"
+                         " | placed in the pool %ld, initialized in %ld batches (%.1f ms in all, %ld waits), %ld not queued",
+                         g_rtSeen, g_rtHadFlag, g_rtChanged, g_rtPooled, g_rtFlushes, Ms(g_rtFlushTicks), g_rtWaits, g_rtDropped);
             }
             LONG asked = 0;
             for (int i = 0; i < 5; ++i) asked += g_sub.prioAsked[i];
@@ -3551,6 +3758,8 @@ static void STDMETHODCALLTYPE h_ExecuteCommandLists(ID3D12CommandQueue* q, UINT 
     int i = QueueIndex(q);
     InterlockedIncrement(&g_submitsAll);
     if (i >= 0) { InterlockedIncrement(&g_queues[i].submits); InterlockedAdd(&g_queues[i].lists, (LONG)n); }
+    if ((g_rtQueued > 0 || g_rtInFlight) && q != g_rtQ)   // GLIDEPATH 0.4: pooled render targets are initialized first
+        RtInitFlush(q, i >= 0 && g_queues[i].type == D3D12_COMMAND_LIST_TYPE_DIRECT);
     o_ExecuteCommandLists(q, n, lists);
 }
 
